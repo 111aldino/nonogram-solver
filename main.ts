@@ -1,62 +1,61 @@
+// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Plain JavaScript (valid erasable TypeScript for Node 22), no deps.
+// Deterministic: no Math.random, no wall-clock reads. The search
+// budget is a pure work counter (DP-cell units), never time, so two
+// executions write byte-identical outputs.
+//
+// Algorithm:
+//   1. Complete line solver (forward/backward DP over block
+//      placements) with queue propagation to a fixpoint.
+//   2. Probing (lookahead) with intersection: candidate unknown
+//      cells on the most constrained lines are tried as FILLED and
+//      as EMPTY on copies with propagation. A contradicting value
+//      forces the other; when both survive, every cell that takes
+//      the same value in both trials (and is still unknown on the
+//      real grid) is forced to that value, then propagated.
+//      Impact scores are kept for branching. Rounds repeat until
+//      nothing new is forced or the phase quota is spent. Probing
+//      runs after root propagation and, budget permitting, inside
+//      search nodes with a smaller per-node quota.
+//   3. DFS branching: whole-line placements when the most
+//      constrained line has few placements; otherwise the unknown
+//      cell with the best probing score (both values force many
+//      cells), higher-impact value first; otherwise marginal
+//      branching — the unknown cell whose filled fraction (from
+//      row and column placement counting) is most extreme
+//      (closest to 0 or 1), majority value first.
+//   4. Placement counts are cached per line and only recomputed
+//      for lines changed since the parent node or touched by the
+//      last propagation.
+
 import fs from 'node:fs';
 import path from 'node:path';
 
-// ============================================================
-// Nonogram solver (Make Fun: nonogram-solver-01-run-20261202)
-// Plain JavaScript (valid as erasable TypeScript), no deps.
-// Deterministic: no Math.random, no clock reads. Work budget
-// is a pure operation counter (DP-cell units), never time.
-//
-// Strategy:
-//   1. Complete line solver (forward/backward DP) + queue
-//      propagation to fixpoint.
-//   2. Probing (lookahead) with intersection: for candidate
-//      unknown cells on the most constrained lines, try FILLED
-//      and EMPTY on copies with propagation. A contradicting
-//      value forces the other; when both survive, every cell
-//      that takes the same value in both trials (and is still
-//      unknown on the real grid) is forced to that value,
-//      followed by propagation. Impact scores are also kept
-//      for branching. Rounds repeat until nothing new is
-//      forced or the phase quota is spent. Probing runs after
-//      root propagation and, budget permitting, inside search
-//      nodes (smaller quota per node).
-//   3. DFS branching: whole-line placements when the most
-//      constrained line has few placements; otherwise the
-//      unknown cell with the best probing score (both values
-//      force many cells), higher-impact value first; otherwise
-//      marginal branching: the unknown cell whose filled
-//      fraction (from row and column placement counting) is
-//      most extreme (closest to 0 or 1), majority value first.
-//   4. Placement counts are cached per line and only
-//      recomputed for lines changed since the parent node or
-//      touched by the last propagation.
-// ============================================================
-
-// ===== Anggaran kerja — KALIBRASI DI SINI =====
-// Total unit kerja DP untuk SEMUA puzzle. Satu unit kira-kira
-// satu sel tabel DP (posisi x indeks blok) yang diproses.
+// ----- Work budget (calibration) -----
+// Total DP work units for ALL puzzles. One unit is roughly one DP
+// table cell (position x block index) processed.
 const WORK_BUDGET_TOTAL = 1800000000;
-// Lantai jatah per puzzle untuk puzzle besar (area >= 1200).
+// Per-puzzle budget floor for large puzzles (area >= 1200).
 const PER_PUZZLE_MIN = 300000000;
-// Jika garis paling terbatas punya <= nilai ini penempatan valid,
-// branch dengan meng-enumerasi semua penempatan garis itu.
+// If the most constrained line has at most this many valid
+// placements, branch by enumerating all of them.
 const PLACEMENT_BRANCH_LIMIT = 24;
-// Cap hitungan penempatan untuk heuristik (di atas ini dianggap "banyak").
+// Cap for placement counting used by heuristics (above = "many").
 const COUNT_CAP = 1000000;
-// Maks sel yang di-probe dalam satu putaran probing di root.
-// Besar karena intersection butuh cakupan luas; jatah fase root
-// (PROBE_ROOT_BUDGET_FRACTION) yang membatasi total kerjanya.
+// Max cells probed in one root probing round. Large because the
+// intersection step needs broad coverage; the root phase quota
+// (PROBE_ROOT_BUDGET_FRACTION) bounds the total work.
 const PROBE_CELLS_PER_ROUND = 2000;
-// Maks sel yang di-probe dalam satu putaran probing di node search.
+// Max cells probed in one probing round inside a search node.
 const PROBE_NODE_CELLS = 60;
-// Fraksi jatah budget satu puzzle yang boleh dipakai fase probing root.
+// Fraction of a puzzle budget the root probing phase may spend.
 const PROBE_ROOT_BUDGET_FRACTION = 0.5;
-// Fraksi jatah budget satu puzzle yang boleh dipakai probing di satu node.
+// Fraction of a puzzle budget one node's probing may spend.
 const PROBE_NODE_BUDGET_FRACTION = 0.05;
-// Probing di node search hanya sampai kedalaman ini.
+// Probing inside search only down to this depth.
 const PROBE_SEARCH_MAX_DEPTH = 10;
-// Probing di node search hanya bila sisa budget puzzle di atas fraksi ini.
+// Probing inside search only while remaining budget stays above
+// this fraction of the puzzle budget.
 const PROBE_SEARCH_MIN_REMAINING_FRACTION = 0.15;
 
 const BUDGET_EXCEEDED = { budgetExceeded: true };
@@ -89,7 +88,7 @@ function parsePuzzle(text) {
   return { W, H, rowClues, colClues };
 }
 
-// ---------- Scratch buffers (reused, typed arrays) ----------
+// ---------- Scratch buffers (reused typed arrays) ----------
 function makeScratch(W, H, rowClues, colClues) {
   const maxN = Math.max(W, H);
   let maxK = 1;
@@ -123,7 +122,7 @@ function chargeWork(work, units) {
 // Transitions from (b, pos):
 //   skip:  cell pos empty            -> (b, pos+1)
 //   place: block b at pos..pos+len-1 -> (b+1, pos+len+1) (separator consumed)
-//          or -> (b+1, n) if block ends exactly at n.
+//          or -> (b+1, n) if the block ends exactly at n.
 // Fills sc.fwd, sc.bwd, sc.prefEmpty. Returns false on contradiction.
 function computeFB(grid, offset, stride, n, clues, sc, work) {
   const k = clues.length;
@@ -264,7 +263,7 @@ function lineCount(grid, offset, stride, n, clues, sc, work) {
 
 // Per-cell count of placements where the cell is filled (Float64,
 // uncapped; total <= 2^n so no overflow). Fills sc.filledCounts,
-// returns total number of placements. Used for marginal branching.
+// returns the total number of placements. Used for marginal branching.
 function lineCellFilledCounts(grid, offset, stride, n, clues, sc, work) {
   const k = clues.length;
   chargeWork(work, (n + 1) * (k + 1) * 3 + n);
